@@ -174,6 +174,26 @@ _LIVE_MAX_CHECK_INTERVAL = 3600
 # errors) tolerated before a scheduled live download is abandoned as errored.
 _LIVE_PROBE_MAX_FAILURES = 5
 
+# How often yt-dlp retries a failed transfer. Used as a library it doesn't
+# retry at all unless told to: the CLI's default of 10 comes from its option
+# parser, not from YoutubeDL. With no retries, a dropped connection fails the
+# download, and in HLS/DASH the fragment is skipped and the file still
+# finishes with a gap.
+_DOWNLOAD_RETRIES = 10
+# yt-dlp also retries back to back unless told to wait, so a connection that
+# takes a few seconds to come back would use all 10 up at once. Exponential
+# waits capped at a minute, the CLI's `--retry-sleep http:exp=1:60`, spread
+# them over about five minutes. Only the 'http' retries wait: they cover 5xx
+# and network errors, including inside a fragment. The 'fragment' retries also
+# cover 4xx, so a wait there would hold every missing fragment for five minutes
+# before yt-dlp skips it.
+_RETRY_SLEEP_MAX_SECONDS = 60
+
+
+def _retry_sleep(n: int) -> float:
+    """Seconds to wait before retry n+1 (yt-dlp passes n = attempt - 1)."""
+    return min(2.0 ** n, _RETRY_SLEEP_MAX_SECONDS)
+
 
 class _AlbumArtistPostProcessor(PostProcessor):
     """Fill missing album-artist metadata from yt-dlp's album-level signals."""
@@ -330,6 +350,36 @@ def _trim_to_name_max(path: str) -> str:
     return os.path.join(directory, (trimmed or '_') + ext)
 
 
+# Names MeTube reads its state from inside STATE_DIR: the JSON stores and the
+# shelve files of the legacy format they replaced, which are still read when
+# no JSON store exists yet.
+_STATE_FILE_NAMES = frozenset(
+    stem + suffix
+    for stem in ('queue', 'completed', 'pending', 'subscriptions')
+    for suffix in ('', '.json', '.db', '.dat', '.dir', '.bak', '.pag')
+)
+
+
+def _is_state_path(real_state_dir: str | None, real_roots, real_target: str) -> bool:
+    """True if a download writing ``real_target`` could plant a file MeTube loads as state.
+
+    All arguments must already be resolved with ``os.path.realpath``. When
+    STATE_DIR sits inside a download root (the Docker image keeps it at
+    ``/downloads/.metube``), nothing a download writes belongs anywhere in it.
+    When STATE_DIR is itself a download root or contains one (both default to
+    ``.`` when run from source), downloads legitimately land beside the state
+    files, so only the state file names are protected.
+    """
+    if not real_state_dir or not _is_within_directory(real_state_dir, real_target):
+        return False
+    if not any(_is_within_directory(real_state_dir, root) for root in real_roots):
+        return True
+    return (
+        os.path.dirname(real_target) == real_state_dir
+        and os.path.basename(real_target) in _STATE_FILE_NAMES
+    )
+
+
 class _ConfinedYoutubeDL(yt_dlp.YoutubeDL):
     """A ``YoutubeDL`` that refuses to emit any output path outside the allowed roots.
 
@@ -345,10 +395,15 @@ class _ConfinedYoutubeDL(yt_dlp.YoutubeDL):
     metadata field carries the traversal. Checking the resolved path (rather than
     the template string) is what makes this robust: the ``..`` only exists after
     expansion, so no ingress string check can see it.
+
+    ``state_dir`` is refused even where it lies inside an allowed root (see
+    ``_is_state_path``): a file a download writes there would be read back as
+    MeTube's own state on the next start.
     """
 
-    def __init__(self, params=None, *, allowed_roots=(), **kwargs):
+    def __init__(self, params=None, *, allowed_roots=(), state_dir=None, **kwargs):
         self._allowed_roots = [os.path.realpath(r) for r in allowed_roots if r]
+        self._state_dir = os.path.realpath(state_dir) if state_dir else None
         super().__init__(params=params, **kwargs)
 
     def prepare_filename(self, *args, **kwargs):
@@ -364,6 +419,10 @@ class _ConfinedYoutubeDL(yt_dlp.YoutubeDL):
             if not any(_is_within_directory(root, resolved) for root in self._allowed_roots):
                 raise yt_dlp.utils.DownloadError(
                     f'Refusing to write outside the download directory: {filename}'
+                )
+            if _is_state_path(self._state_dir, self._allowed_roots, resolved):
+                raise yt_dlp.utils.DownloadError(
+                    f"Refusing to write into MeTube's state directory: {filename}"
                 )
         return filename
 
@@ -403,6 +462,13 @@ def _resolve_outtmpl_fields(template: str, info_dict: dict, prefixes: tuple[str,
             template = template[:match.start()] + resolved + template[match.end():]
 
     return template
+
+
+def _prefix_outtmpl_basename(template: str, prefix: str) -> str:
+    """Put *prefix* on the final path component, keeping '/' separators."""
+    directory, _, name = template.rpartition('/')
+    return f'{directory}/{prefix}.{name}' if directory else f'{prefix}.{name}'
+
 
 _MAX_ENTRY_SANITIZE_DEPTH = 64
 
@@ -783,10 +849,11 @@ class Download:
             cls.manager.shutdown()
             cls.manager = None
 
-    def __init__(self, download_dir, temp_dir, output_template, output_template_chapter, quality, format, ytdl_opts, info, allow_private=False):
+    def __init__(self, download_dir, temp_dir, output_template, output_template_chapter, quality, format, ytdl_opts, info, allow_private=False, state_dir=None):
         self._init_state(info)
         self.download_dir = download_dir
         self.temp_dir = temp_dir
+        self.state_dir = state_dir
         self.output_template = output_template
         self.output_template_chapter = output_template_chapter
         self.allow_private = allow_private
@@ -901,7 +968,14 @@ class Download:
                     requested_subtitles = d.get('info_dict', {}).get('requested_subtitles', {}) or {}
                     for subtitle in requested_subtitles.values():
                         if isinstance(subtitle, dict) and subtitle.get('filepath'):
-                            self.status_queue.put({'subtitle_file': subtitle['filepath']})
+                            # filepath is where yt-dlp wrote the file, in the
+                            # temp location; MoveFiles has just moved it into
+                            # __finaldir under the same name, as for the media.
+                            subtitle_path = subtitle['filepath']
+                            if '__finaldir' in d['info_dict']:
+                                subtitle_path = os.path.join(
+                                    d['info_dict']['__finaldir'], os.path.basename(subtitle_path))
+                            self.status_queue.put({'subtitle_file': subtitle_path})
 
             # Capture all chapter files when SplitChapters finishes
             elif d.get('postprocessor') == 'SplitChapters' and d.get('status') == 'finished':
@@ -923,6 +997,7 @@ class Download:
         ydl = _ConfinedYoutubeDL(
             params=params,
             allowed_roots=(self.download_dir, self.temp_dir),
+            state_dir=self.state_dir,
         )
         if getattr(self.info, 'download_type', '') == 'audio':
             ydl.add_post_processor(_AlbumArtistPostProcessor(ydl), when='pre_process')
@@ -982,6 +1057,10 @@ class Download:
                 'format': self.format,
                 'socket_timeout': 30,
                 'ignore_no_formats_error': True,
+                # Before **self.ytdl_opts, so user values replace these.
+                'retries': _DOWNLOAD_RETRIES,
+                'fragment_retries': _DOWNLOAD_RETRIES,
+                'retry_sleep_functions': {'http': _retry_sleep},
                 **self.ytdl_opts,
                 # paths and outtmpl are dicts of independent keys. A user value
                 # (YTDL_OPTIONS, a preset, an override) is merged into MeTube's
@@ -1023,7 +1102,11 @@ class Download:
 
             # Add chapter splitting options if enabled
             if self.info.split_by_chapters:
-                ytdl_params['outtmpl']['chapter'] = self.info.chapter_template
+                chapter_template = self.info.chapter_template
+                if chapter_template and len(self.info.custom_name_prefix):
+                    chapter_template = _prefix_outtmpl_basename(
+                        chapter_template, self.info.custom_name_prefix)
+                ytdl_params['outtmpl']['chapter'] = chapter_template
                 if 'postprocessors' not in ytdl_params:
                     ytdl_params['postprocessors'] = []
                 ytdl_params['postprocessors'].append({
@@ -1232,8 +1315,10 @@ class Download:
                 if not existing:
                     self.info.subtitle_files.append({'filename': rel_path, 'size': file_size})
                 # Prefer first subtitle file as the primary result link in captions mode.
+                # It replaces any filename the progress hook set: that one is the
+                # path before MoveFiles, in the temp location when that differs.
                 if getattr(self.info, 'download_type', '') == 'captions' and (
-                    not getattr(self.info, 'filename', None) or
+                    self.info.subtitle_files[0]['filename'] == rel_path or
                     str(getattr(self.info, 'format', '')).lower() == 'txt'
                 ):
                     self.info.filename = rel_path
@@ -1696,7 +1781,8 @@ class DownloadQueue:
         if self.config.ARCHIVE_FILE:
             opts['download_archive'] = self.config.ARCHIVE_FILE
         opts.update(merge_ytdl_option_layers(
-            ytdl_options_presets, ytdl_options_overrides, self.config.YTDL_OPTIONS_PRESETS
+            ytdl_options_presets, ytdl_options_overrides, self.config.YTDL_OPTIONS_PRESETS,
+            allow_overrides=self.config.ALLOW_YTDL_OPTIONS_OVERRIDES,
         ))
         # A deep copy: YoutubeDL writes its own defaults into nested option
         # dicts such as outtmpl in place. Sharing them with the config let the
@@ -1753,6 +1839,8 @@ class DownloadQueue:
             real_base_directory = os.path.realpath(base_directory)
             if not _is_within_directory(real_base_directory, dldirectory):
                 return None, {'status': 'error', 'msg': f'Folder "{folder}" must resolve inside the base download directory "{real_base_directory}"'}
+            if _is_state_path(os.path.realpath(self.config.STATE_DIR), (real_base_directory,), dldirectory):
+                return None, {'status': 'error', 'msg': f'Folder "{folder}" is inside MeTube\'s state directory and cannot be used for downloads'}
             if not os.path.isdir(dldirectory):
                 if not self.config.CREATE_CUSTOM_DIRS:
                     return None, {'status': 'error', 'msg': f'Folder "{folder}" for download does not exist inside base directory "{real_base_directory}", and CREATE_CUSTOM_DIRS is not true in the configuration.'}
@@ -1765,9 +1853,12 @@ class DownloadQueue:
         dldirectory, error_message = self.__calc_download_path(dl.download_type, dl.folder)
         if error_message is not None:
             return error_message
-        output = self.config.OUTPUT_TEMPLATE if len(dl.custom_name_prefix) == 0 else f'{dl.custom_name_prefix}.{self.config.OUTPUT_TEMPLATE}'
+        output = self.config.OUTPUT_TEMPLATE
         output_chapter = self.config.OUTPUT_TEMPLATE_CHAPTER
         entry = getattr(dl, 'entry', None)
+        feed_item = entry is not None and (
+            entry.get('playlist_index') is not None or entry.get('channel_index') is not None
+        )
         if entry is not None and entry.get('playlist_index') is not None:
             if len(self.config.OUTPUT_TEMPLATE_PLAYLIST):
                 output = self.config.OUTPUT_TEMPLATE_PLAYLIST
@@ -1778,6 +1869,11 @@ class DownloadQueue:
                 output = self.config.OUTPUT_TEMPLATE_CHANNEL
             sanitized = {k: _sanitize_path_component(v) for k, v in entry.items()}
             output = _resolve_outtmpl_fields(output, sanitized, ('channel',))
+        if len(dl.custom_name_prefix):
+            if feed_item:
+                output = _prefix_outtmpl_basename(output, dl.custom_name_prefix)
+            else:
+                output = f'{dl.custom_name_prefix}.{output}'
         ytdl_options = self._build_ytdl_options(
             getattr(dl, 'ytdl_options_presets', None),
             self._archive_overrides(getattr(dl, 'ytdl_options_overrides', {}) or {},
@@ -1788,7 +1884,7 @@ class DownloadQueue:
         if playlist_item_limit > 0:
             log.info(f'playlist limit is set. Processing only first {playlist_item_limit} entries')
             ytdl_options['playlistend'] = playlist_item_limit
-        download = Download(dldirectory, self.config.TEMP_DIR, output, output_chapter, dl.quality, dl.format, ytdl_options, dl, allow_private=self.config.ALLOW_PRIVATE_ADDRESSES)
+        download = Download(dldirectory, self.config.TEMP_DIR, output, output_chapter, dl.quality, dl.format, ytdl_options, dl, allow_private=self.config.ALLOW_PRIVATE_ADDRESSES, state_dir=self.config.STATE_DIR)
         is_upcoming = (
             getattr(dl, 'live_status', None) == 'is_upcoming'
             or getattr(dl, 'status', None) == 'scheduled'
@@ -1875,6 +1971,7 @@ class DownloadQueue:
         ):
             _ConfinedYoutubeDL(
                 params=params, allowed_roots=(dldirectory, self.config.TEMP_DIR),
+                state_dir=self.config.STATE_DIR,
             ).process_ie_result(feed, download=False)
 
     async def __write_feed_metadata(self, entry, etype, options: DownloadOptions):
@@ -1934,6 +2031,14 @@ class DownloadQueue:
                 if _add_gen is not None and self._add_generation != _add_gen:
                     log.info(f'Playlist add canceled after processing {len(already)} entries')
                     return {'status': 'ok', 'msg': f'Canceled - added {len(already)} items before cancel'}
+                if etr.get('_type') == 'playlist' and etr.get('entries') is not None:
+                    # A playlist of playlists: a channel URL without a tab comes
+                    # back as one per tab (Videos, Live, Shorts). Queued as a
+                    # video, each tab became a single row that downloaded the
+                    # whole tab, and a retry of it named the folder differently
+                    # (#1111). Add its videos exactly as the tab's own URL would.
+                    results.append(await self.__add_entry(etr, options, already, _add_gen))
+                    continue
                 if "id" not in etr:
                     etr["id"] = _entry_id(etr)
                 etr["_type"] = "video"
